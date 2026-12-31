@@ -1,0 +1,32 @@
+name: Build Quadro VPN APK
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply VPN patches
+        run: python3 patch_vpn.txt
+      - name: Download libv2ray.aar
+        run: |
+          mkdir -p app/libs
+          curl -fSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.11.26/libv2ray.aar"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuadroVPN-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

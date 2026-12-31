@@ -1,0 +1,4 @@
+-keepattributes *Annotation*, InnerClasses
+-keep class com.quadro.vpn.core.model.** { *; }
+-keep class kotlinx.serialization.** { *; }
+-dontwarn okhttp3.**

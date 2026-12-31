@@ -155,7 +155,7 @@ import android.content.pm.ServiceInfo
                         registerScreenOffReceiver()
                     }
 
-                    val xrayJson = XrayConfigGenerator.generate(server, settings, routing, dnsOverride)
+                    val xrayJson = XrayConfigGenerator.generate(server, settings, routing, dnsOverride, !proxyOnly)
 CoreBridge.init(this@QuadroVpnService)
                     CoreBridge.startCore(xrayJson, tunFd).getOrThrow()
 
@@ -199,6 +199,7 @@ CoreBridge.init(this@QuadroVpnService)
         }
 
         private fun stopTunnel() {
+            if (_state.value == ConnectionState.DISCONNECTED && vpnInterface == null) return
             _state.value = ConnectionState.DISCONNECTING
             statsJob?.cancel()
             unregisterScreenOffReceiver()

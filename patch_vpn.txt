@@ -4,7 +4,8 @@ import subprocess
 
 changed = []
 
-# 1. Rewrite XrayConfigGenerator.kt with native Xray TUN inbound, geoip/geosite-safe routing, and full protocol support
+# 1. Rewrite XrayConfigGenerator.kt with native Xray TUN inbound, geoip/geosite-safe routing,
+#    full Hysteria2 (Xray v26.11.9 native hysteria outbound + salamander finalmask), and ping config generator
 gen_path = Path("app/src/main/java/com/quadro/vpn/vpn/XrayConfigGenerator.kt")
 gen_code = r'''package com.quadro.vpn.vpn
 
@@ -48,6 +49,24 @@ object XrayConfigGenerator {
         return entries.map { it.trim() }
             .filter { it.isNotBlank() && !it.startsWith("geosite:", ignoreCase = true) }
             .distinct()
+    }
+
+    fun generateForPing(server: ServerConfig, settings: AppSettings = AppSettings()): String {
+        if (!server.rawJson.isNullOrBlank()) return server.rawJson
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("loglevel", "none")
+            }
+            putJsonArray("inbounds") {}
+            putJsonArray("outbounds") {
+                add(buildProxyOutbound(server, settings))
+                addJsonObject {
+                    put("tag", "direct")
+                    put("protocol", "freedom")
+                }
+            }
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), root)
     }
 
     fun generate(
@@ -226,8 +245,71 @@ object XrayConfigGenerator {
         }.getOrDefault(value)
     }
 
+    private fun buildHysteria2Outbound(server: ServerConfig): JsonObject {
+        val uri = runCatching { Uri.parse(server.rawUri) }.getOrNull()
+        val auth = uri?.userInfo ?: ""
+        val sni = uri?.getQueryParameter("sni")?.takeIf { it.isNotBlank() }
+            ?: uri?.getQueryParameter("peer")?.takeIf { it.isNotBlank() }
+            ?: server.host
+        val insecure = uri?.getQueryParameter("insecure")?.let { it == "1" || it.equals("true", ignoreCase = true) } == true ||
+            uri?.getQueryParameter("allowInsecure")?.let { it == "1" || it.equals("true", ignoreCase = true) } == true
+        val obfs = uri?.getQueryParameter("obfs")?.lowercase().orEmpty()
+        val obfsPassword = uri?.getQueryParameter("obfs-password").orEmpty()
+        val alpnParam = uri?.getQueryParameter("alpn")
+
+        return buildJsonObject {
+            put("tag", "proxy")
+            put("protocol", "hysteria")
+            putJsonObject("settings") {
+                put("version", 2)
+                put("address", server.host)
+                put("port", server.port)
+            }
+            putJsonObject("streamSettings") {
+                put("network", "hysteria")
+                put("security", "tls")
+                putJsonObject("tlsSettings") {
+                    put("serverName", sni)
+                    putJsonArray("alpn") {
+                        if (!alpnParam.isNullOrBlank()) {
+                            alpnParam.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach { add(it) }
+                        } else {
+                            add("h3")
+                        }
+                    }
+                    if (insecure) {
+                        put("allowInsecure", true)
+                    }
+                }
+                putJsonObject("hysteriaSettings") {
+                    put("version", 2)
+                    if (auth.isNotBlank()) {
+                        put("auth", auth)
+                    }
+                }
+                if (obfs == "salamander" && obfsPassword.isNotBlank()) {
+                    putJsonObject("finalmask") {
+                        putJsonArray("udp") {
+                            addJsonObject {
+                                put("type", "salamander")
+                                putJsonObject("settings") {
+                                    put("password", obfsPassword)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun buildProxyOutbound(server: ServerConfig, settings: AppSettings): JsonObject {
         val proto = server.protocol.lowercase()
+
+        // Native Xray-core v26.11.9 Hysteria2 outbound
+        if (proto == "hysteria2" || proto == "hysteria" || proto == "hy2") {
+            return buildHysteria2Outbound(server)
+        }
 
         // Special handling for vmess://<base64-json>
         if (proto == "vmess" && server.rawUri.startsWith("vmess://", ignoreCase = true)) {
@@ -402,7 +484,7 @@ object XrayConfigGenerator {
                     }
                 }
             }
-            if (settings.muxEnabled && proto != "vless") {
+            if (settings.muxEnabled && proto != "vless" && proto != "hysteria" && proto != "hysteria2") {
                 putJsonObject("mux") {
                     put("enabled", true)
                     put("concurrency", 8)
@@ -416,27 +498,110 @@ if gen_path.read_text(encoding="utf-8") != gen_code:
     gen_path.write_text(gen_code, encoding="utf-8")
     changed.append(str(gen_path))
 
-# 2. Patch QuadroVpnService.kt to pass enableTun=!proxyOnly and avoid duplicate disconnect logs
-svc_path = Path("app/src/main/java/com/quadro/vpn/vpn/QuadroVpnService.kt")
-svc = svc_path.read_text(encoding="utf-8")
-orig_svc = svc
-svc = svc.replace(
-    "XrayConfigGenerator.generate(server, settings, routing, dnsOverride)",
-    "XrayConfigGenerator.generate(server, settings, routing, dnsOverride, !proxyOnly)",
-)
-if "if (_state.value == ConnectionState.DISCONNECTED && vpnInterface == null) return" not in svc:
-    svc = svc.replace(
-        "private fun stopTunnel() {\n",
-        "private fun stopTunnel() {\n            if (_state.value == ConnectionState.DISCONNECTED && vpnInterface == null) return\n",
-    )
-if svc != orig_svc:
-    svc_path.write_text(svc, encoding="utf-8")
-    changed.append(str(svc_path))
+# 2. Add measureOutboundDelay to CoreBridge.kt so UDP/QUIC protocols like Hysteria2 can be pinged through Xray-core
+cb_path = Path("app/src/main/java/com/quadro/vpn/vpn/CoreBridge.kt")
+cb = cb_path.read_text(encoding="utf-8")
+if "fun measureOutboundDelay(" not in cb:
+    target = "    fun stopCore() {"
+    addition = '''    fun measureOutboundDelay(xrayJsonConfig: String, testUrl: String = "https://www.gstatic.com/generate_204"): Int {
+        return runCatching {
+            val ms = Libv2ray.measureOutboundDelay(xrayJsonConfig, testUrl.ifBlank { "https://www.gstatic.com/generate_204" })
+            if (ms > 0L) ms.toInt() else -1
+        }.getOrDefault(-1)
+    }
+
+    fun stopCore() {'''
+    if target in cb:
+        cb = cb.replace(target, addition, 1)
+        cb_path.write_text(cb, encoding="utf-8")
+        changed.append(str(cb_path))
+
+# 3. Update PingEngine.kt so HYSTERIA2 (UDP/QUIC) pings via CoreBridge.measureOutboundDelay instead of TCP connect
+ping_path = Path("app/src/main/java/com/quadro/vpn/core/network/PingEngine.kt")
+ping_code = r'''package com.quadro.vpn.core.network
+
+import com.quadro.vpn.core.model.PingProtocol
+import com.quadro.vpn.core.model.ServerConfig
+import com.quadro.vpn.vpn.CoreBridge
+import com.quadro.vpn.vpn.XrayConfigGenerator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+
+object PingEngine {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun pingServer(
+        server: ServerConfig,
+        protocol: PingProtocol,
+        testUrl: String = "https://www.gstatic.com/generate_204",
+        timeoutMs: Int = 3500
+    ): Int = withContext(Dispatchers.IO) {
+        if (server.host.isBlank() || server.host == "custom.json") return@withContext -1
+        val protoLower = server.protocol.lowercase()
+        val effectiveUrl = testUrl.ifBlank { "https://www.gstatic.com/generate_204" }
+
+        // Hysteria2 / QUIC / UDP protocols cannot be tested with TCP connect; use Xray real outbound delay
+        if (protoLower == "hysteria2" || protoLower == "hysteria" || protoLower == "hy2") {
+            return@withContext xrayDelayPing(server, effectiveUrl)
+        }
+
+        return@withContext when (protocol) {
+            PingProtocol.TCP_CONNECT, PingProtocol.QUADRO_PING -> tcpPing(server.host, server.port, timeoutMs)
+            PingProtocol.HTTP_GET -> httpPing(effectiveUrl, "GET")
+            PingProtocol.HTTP_HEAD -> httpPing(effectiveUrl, "HEAD")
+        }
+    }
+
+    private fun xrayDelayPing(server: ServerConfig, testUrl: String): Int {
+        return runCatching {
+            val cfg = XrayConfigGenerator.generateForPing(server)
+            CoreBridge.measureOutboundDelay(cfg, testUrl)
+        }.getOrDefault(-1)
+    }
+
+    private fun tcpPing(host: String, port: Int, timeoutMs: Int): Int {
+        return try {
+            val start = System.nanoTime()
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+            }
+            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private fun httpPing(url: String, method: String): Int {
+        return try {
+            val start = System.nanoTime()
+            val req = Request.Builder().url(url).method(method, null).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful || resp.code == 204) {
+                    ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+                } else -1
+            }
+        } catch (_: Exception) {
+            -1
+        }
+    }
+}
+'''
+if ping_path.read_text(encoding="utf-8") != ping_code:
+    ping_path.write_text(ping_code, encoding="utf-8")
+    changed.append(str(ping_path))
 
 if changed:
     subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
     subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
     subprocess.run(["git", "add"] + changed, check=True)
-    subprocess.run(["git", "commit", "-m", "Fix geoip.dat routing crash and add Xray native TUN inbound [skip ci]"], check=False)
+    subprocess.run(["git", "commit", "-m", "Add native Xray Hysteria2 outbound and real QUIC/Xray ping [skip ci]"], check=False)
     subprocess.run(["git", "push", "origin", "main"], check=False)
 print("Patched files:", changed)

@@ -10,6 +10,8 @@ import libv2ray.Libv2ray
 
 object CoreBridge {
     private var controller: CoreController? = null
+    @Volatile
+    private var initialized = false
 
     val isRunning: Boolean
         get() = runCatching { controller?.isRunning == true }.getOrDefault(false)
@@ -34,12 +36,14 @@ object CoreBridge {
     }
 
     fun init(context: Context) {
+        if (initialized) return
         runCatching {
             Seq.setContext(context.applicationContext)
             Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
             if (controller == null) {
                 controller = Libv2ray.newCoreController(callbackHandler)
             }
+            initialized = true
             TunnelLogStore.log(LogLevel.INFO, "CORE", "Loaded Xray version: ${Libv2ray.checkVersionX()}")
         }.onFailure { err ->
             TunnelLogStore.log(LogLevel.ERROR, "CORE", "Core init failed: ${err.message}")

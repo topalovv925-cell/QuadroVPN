@@ -14,7 +14,10 @@
     import com.quadro.vpn.core.storage.QuadroRepository
     import com.quadro.vpn.core.storage.TunnelLogStore
     import com.quadro.vpn.core.util.AppIconManager
+    import com.quadro.vpn.vpn.CoreBridge
     import com.quadro.vpn.vpn.QuadroVpnService
+    import kotlinx.coroutines.Job
+    import kotlinx.coroutines.withTimeoutOrNull
     import kotlinx.coroutines.async
     import kotlinx.coroutines.awaitAll
     import kotlinx.coroutines.flow.*
@@ -35,8 +38,12 @@
         val providers: StateFlow<List<ProviderProfile>> = repo.providersFlow
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-        val servers: StateFlow<List<ServerConfig>> = repo.serversFlow
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        private val _livePingOverrides = MutableStateFlow<Map<String, Int>>(emptyMap())
+        private var pingJob: Job? = null
+
+        val servers: StateFlow<List<ServerConfig>> = combine(repo.serversFlow, _livePingOverrides) { list, overrides ->
+            if (overrides.isEmpty()) list else list.map { srv -> overrides[srv.id]?.let { srv.copy(pingMs = it) } ?: srv }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
         val selectedServerId: StateFlow<String?> = repo.selectedServerIdFlow
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -282,27 +289,39 @@
         }
 
         fun pingProvider(providerId: String? = null) {
-            viewModelScope.launch {
+            pingJob?.cancel()
+            pingJob = viewModelScope.launch {
                 _isBusy.value = true
+                CoreBridge.init(getApplication())
+                val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }
+                val targetIds = targetList.map { it.id }.toSet()
+                _pingingServerIds.value = targetIds
                 try {
-                    val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }
-                    _pingingServerIds.value = targetList.map { it.id }.toSet()
                     val provider = providerId?.let { id -> providers.value.find { it.id == id } }
                     val protoName = provider?.pingProtocol ?: settings.value.globalPingProtocol
                     val proto = runCatching { PingProtocol.valueOf(protoName) }.getOrDefault(PingProtocol.QUADRO_PING)
                     val url = provider?.pingUrl ?: settings.value.globalPingUrl
 
                     val results = targetList.map { srv ->
-                        async { srv.id to PingEngine.pingServer(srv, proto, url) }
+                        async {
+                            val ms = withTimeoutOrNull(4500L) {
+                                PingEngine.pingServer(srv, proto, url, timeoutMs = 3500)
+                            } ?: -1
+                            _livePingOverrides.update { it + (srv.id to ms) }
+                            _pingingServerIds.update { it - srv.id }
+                            srv.id to ms
+                        }
                     }.awaitAll().toMap()
 
-                    val updated = servers.value.map { srv ->
+                    val updated = repo.serversFlow.first().map { srv ->
                         results[srv.id]?.let { srv.copy(pingMs = it) } ?: srv
                     }
                     repo.saveServers(updated)
+                    _livePingOverrides.value = emptyMap()
                     TunnelLogStore.log(LogLevel.INFO, "PING", "Tested ${results.size} server(s) via ${proto.label}")
                     notify("Пинг завершён (${results.size})")
                 } finally {
+                    _pingingServerIds.value = emptySet()
                     _isBusy.value = false
                 }
             }

@@ -4,12 +4,15 @@ import com.quadro.vpn.core.model.PingProtocol
 import com.quadro.vpn.core.model.ServerConfig
 import com.quadro.vpn.vpn.CoreBridge
 import com.quadro.vpn.vpn.XrayConfigGenerator
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 object PingEngine {
@@ -17,6 +20,10 @@ object PingEngine {
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(4, TimeUnit.SECONDS)
         .build()
+
+    private val xrayPingExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "quadro-xray-ping").apply { isDaemon = true }
+    }
 
     suspend fun pingServer(
         server: ServerConfig,
@@ -28,9 +35,9 @@ object PingEngine {
         val protoLower = server.protocol.lowercase()
         val effectiveUrl = testUrl.ifBlank { "https://www.gstatic.com/generate_204" }
 
-        // Hysteria2 / QUIC / UDP protocols cannot be tested with TCP connect; use Xray real outbound delay
+        // Hysteria2 / QUIC / UDP protocols cannot be tested with TCP connect; use Xray real outbound delay with hard 4s timeout
         if (protoLower == "hysteria2" || protoLower == "hysteria" || protoLower == "hy2") {
-            return@withContext xrayDelayPing(server, effectiveUrl)
+            return@withContext xrayDelayPing(server, effectiveUrl, timeoutMs.coerceAtLeast(4000).toLong())
         }
 
         return@withContext when (protocol) {
@@ -40,11 +47,16 @@ object PingEngine {
         }
     }
 
-    private fun xrayDelayPing(server: ServerConfig, testUrl: String): Int {
-        return runCatching {
-            val cfg = XrayConfigGenerator.generateForPing(server)
-            CoreBridge.measureOutboundDelay(cfg, testUrl)
-        }.getOrDefault(-1)
+    private suspend fun xrayDelayPing(server: ServerConfig, testUrl: String, timeoutMs: Long): Int {
+        val deferred = CompletableDeferred<Int>()
+        xrayPingExecutor.execute {
+            val ms = runCatching {
+                val cfg = XrayConfigGenerator.generateForPing(server)
+                CoreBridge.measureOutboundDelay(cfg, testUrl)
+            }.getOrDefault(-1)
+            deferred.complete(ms)
+        }
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: -1
     }
 
     private fun tcpPing(host: String, port: Int, timeoutMs: Int): Int {

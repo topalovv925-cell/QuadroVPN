@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import subprocess
+
+changed = []
+
+# 1. Patch QuadroViewModel.kt for explicit logging and exception handling
+vm_path = Path("app/src/main/java/com/quadro/vpn/ui/QuadroViewModel.kt")
+vm = vm_path.read_text(encoding="utf-8")
+if "TUNNEL_VM" not in vm:
+    vm = vm.replace(
+        "    fun toggleConnection() {",
+        '    fun toggleConnection() {\n        TunnelLogStore.log(LogLevel.INFO, "TUNNEL_VM", "Button tapped (state=${connectionState.value}, servers=${servers.value.size})")',
+    )
+    vm = vm.replace(
+        "        ctx.startForegroundService(intent)",
+        '''        runCatching {
+            TunnelLogStore.log(LogLevel.INFO, "TUNNEL_VM", "Starting service for ${server.name} (${server.protocol} ${server.transport} ${server.security})")
+            ctx.startForegroundService(intent)
+        }.onFailure { err ->
+            TunnelLogStore.log(LogLevel.ERROR, "TUNNEL_VM", "startForegroundService failed: ${err.message}")
+            notify("Ошибка запуска VPN-сервиса: ${err.message}")
+        }''',
+    )
+    vm_path.write_text(vm, encoding="utf-8")
+    changed.append(str(vm_path))
+
+# 2. Patch QuadroVpnService.kt for Android 14+ foregroundServiceType + early logging
+svc_path = Path("app/src/main/java/com/quadro/vpn/vpn/QuadroVpnService.kt")
+svc = svc_path.read_text(encoding="utf-8")
+if "FOREGROUND_SERVICE_TYPE_SPECIAL_USE" not in svc:
+    svc = svc.replace(
+        "import android.app.PendingIntent",
+        "import android.app.PendingIntent\nimport android.content.pm.ServiceInfo",
+    )
+    svc = svc.replace(
+        '        startForeground(NOTIF_ID, buildNotification("Подключение к ${server.name}..."))',
+        '''        TunnelLogStore.log(LogLevel.INFO, "SERVICE", "startTunnel: ${server.name} (${server.protocol}/${server.transport}/${server.security})")
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, buildNotification("Подключение к ${server.name}..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, buildNotification("Подключение к ${server.name}..."))
+            }
+        }.onFailure { err ->
+            TunnelLogStore.log(LogLevel.ERROR, "SERVICE", "startForeground failed: ${err.message}")
+        }''',
+    )
+    svc = svc.replace(
+        "        if (server != null) {\n                    startTunnel(server, settings, routing, dnsOverride)\n                }",
+        '        if (server != null) {\n                    startTunnel(server, settings, routing, dnsOverride)\n                } else {\n                    TunnelLogStore.log(LogLevel.ERROR, "SERVICE", "ACTION_START received with null server")\n                }',
+    )
+    svc_path.write_text(svc, encoding="utf-8")
+    changed.append(str(svc_path))
+
+# 3. Patch XrayConfigGenerator.kt for full TLS/WS/gRPC/Trojan/Shadowsocks support
+gen_path = Path("app/src/main/java/com/quadro/vpn/vpn/XrayConfigGenerator.kt")
+gen = gen_path.read_text(encoding="utf-8")
+if "tlsSettings" not in gen:
+    old_fn_start = gen.index("    private fun buildProxyOutbound(")
+    new_fn = '''    private fun buildProxyOutbound(server: ServerConfig, settings: AppSettings): JsonObject {
+        val uri = runCatching { Uri.parse(server.rawUri) }.getOrNull()
+        val userInfo = uri?.userInfo ?: ""
+        val proto = server.protocol.lowercase()
+        val net = server.transport.lowercase().ifBlank { "tcp" }
+        val sec = server.security.lowercase().ifBlank { "none" }
+        val sni = uri?.getQueryParameter("sni") ?: uri?.getQueryParameter("peer") ?: server.host
+        val fp = uri?.getQueryParameter("fp") ?: "chrome"
+
+        return buildJsonObject {
+            put("tag", "proxy")
+            put("protocol", proto)
+            putJsonObject("settings") {
+                when (proto) {
+                    "trojan" -> {
+                        putJsonArray("servers") {
+                            addJsonObject {
+                                put("address", server.host)
+                                put("port", server.port)
+                                put("password", userInfo)
+                            }
+                        }
+                    }
+                    "shadowsocks" -> {
+                        val method = userInfo.substringBefore(":").ifBlank { "aes-256-gcm" }
+                        val pass = userInfo.substringAfter(":", "")
+                        putJsonArray("servers") {
+                            addJsonObject {
+                                put("address", server.host)
+                                put("port", server.port)
+                                put("method", method)
+                                put("password", pass)
+                            }
+                        }
+                    }
+                    else -> {
+                        putJsonArray("vnext") {
+                            addJsonObject {
+                                put("address", server.host)
+                                put("port", server.port)
+                                putJsonArray("users") {
+                                    addJsonObject {
+                                        put("id", userInfo)
+                                        put("encryption", uri?.getQueryParameter("encryption") ?: "none")
+                                        if (proto == "vmess") {
+                                            put("alterId", 0)
+                                            put("security", "auto")
+                                        }
+                                        uri?.getQueryParameter("flow")?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            putJsonObject("streamSettings") {
+                put("network", net)
+                put("security", sec)
+                if (sec == "reality") {
+                    putJsonObject("realitySettings") {
+                        put("serverName", sni)
+                        put("publicKey", uri?.getQueryParameter("pbk") ?: "")
+                        put("shortId", uri?.getQueryParameter("sid") ?: "")
+                        put("fingerprint", fp)
+                        uri?.getQueryParameter("spx")?.takeIf { it.isNotBlank() }?.let { put("spiderX", it) }
+                    }
+                } else if (sec == "tls") {
+                    putJsonObject("tlsSettings") {
+                        put("serverName", sni)
+                        put("fingerprint", fp)
+                        if (uri?.getQueryParameter("allowInsecure") == "1") {
+                            put("allowInsecure", true)
+                        }
+                    }
+                }
+                if (net == "ws") {
+                    putJsonObject("wsSettings") {
+                        put("path", uri?.getQueryParameter("path") ?: "/")
+                        uri?.getQueryParameter("host")?.takeIf { it.isNotBlank() }?.let { h ->
+                            putJsonObject("headers") { put("Host", h) }
+                        }
+                    }
+                } else if (net == "grpc") {
+                    putJsonObject("grpcSettings") {
+                        put("serviceName", uri?.getQueryParameter("serviceName") ?: "")
+                    }
+                }
+            }
+            if (settings.muxEnabled && proto != "vless") {
+                putJsonObject("mux") {
+                    put("enabled", true)
+                    put("concurrency", 8)
+                }
+            }
+        }
+    }
+}
+'''
+    gen = gen[:old_fn_start] + new_fn
+    gen_path.write_text(gen, encoding="utf-8")
+    changed.append(str(gen_path))
+
+if changed:
+    subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+    subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
+    subprocess.run(["git", "add"] + changed, check=True)
+    subprocess.run(["git", "commit", "-m", "Patch VPN FGS, logging, and Xray outbound settings [skip ci]"], check=False)
+    subprocess.run(["git", "push", "origin", "main"], check=False)
+print("Patched files:", changed)

@@ -42,6 +42,24 @@ object XrayConfigGenerator {
             .distinct()
     }
 
+    fun generateForPing(server: ServerConfig, settings: AppSettings = AppSettings()): String {
+        if (!server.rawJson.isNullOrBlank()) return server.rawJson
+        val root = buildJsonObject {
+            putJsonObject("log") {
+                put("loglevel", "none")
+            }
+            putJsonArray("inbounds") {}
+            putJsonArray("outbounds") {
+                add(buildProxyOutbound(server, settings))
+                addJsonObject {
+                    put("tag", "direct")
+                    put("protocol", "freedom")
+                }
+            }
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), root)
+    }
+
     fun generate(
         server: ServerConfig,
         settings: AppSettings,
@@ -218,8 +236,71 @@ object XrayConfigGenerator {
         }.getOrDefault(value)
     }
 
+    private fun buildHysteria2Outbound(server: ServerConfig): JsonObject {
+        val uri = runCatching { Uri.parse(server.rawUri) }.getOrNull()
+        val auth = uri?.userInfo ?: ""
+        val sni = uri?.getQueryParameter("sni")?.takeIf { it.isNotBlank() }
+            ?: uri?.getQueryParameter("peer")?.takeIf { it.isNotBlank() }
+            ?: server.host
+        val insecure = uri?.getQueryParameter("insecure")?.let { it == "1" || it.equals("true", ignoreCase = true) } == true ||
+            uri?.getQueryParameter("allowInsecure")?.let { it == "1" || it.equals("true", ignoreCase = true) } == true
+        val obfs = uri?.getQueryParameter("obfs")?.lowercase().orEmpty()
+        val obfsPassword = uri?.getQueryParameter("obfs-password").orEmpty()
+        val alpnParam = uri?.getQueryParameter("alpn")
+
+        return buildJsonObject {
+            put("tag", "proxy")
+            put("protocol", "hysteria")
+            putJsonObject("settings") {
+                put("version", 2)
+                put("address", server.host)
+                put("port", server.port)
+            }
+            putJsonObject("streamSettings") {
+                put("network", "hysteria")
+                put("security", "tls")
+                putJsonObject("tlsSettings") {
+                    put("serverName", sni)
+                    putJsonArray("alpn") {
+                        if (!alpnParam.isNullOrBlank()) {
+                            alpnParam.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach { add(it) }
+                        } else {
+                            add("h3")
+                        }
+                    }
+                    if (insecure) {
+                        put("allowInsecure", true)
+                    }
+                }
+                putJsonObject("hysteriaSettings") {
+                    put("version", 2)
+                    if (auth.isNotBlank()) {
+                        put("auth", auth)
+                    }
+                }
+                if (obfs == "salamander" && obfsPassword.isNotBlank()) {
+                    putJsonObject("finalmask") {
+                        putJsonArray("udp") {
+                            addJsonObject {
+                                put("type", "salamander")
+                                putJsonObject("settings") {
+                                    put("password", obfsPassword)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun buildProxyOutbound(server: ServerConfig, settings: AppSettings): JsonObject {
         val proto = server.protocol.lowercase()
+
+        // Native Xray-core v26.11.9 Hysteria2 outbound
+        if (proto == "hysteria2" || proto == "hysteria" || proto == "hy2") {
+            return buildHysteria2Outbound(server)
+        }
 
         // Special handling for vmess://<base64-json>
         if (proto == "vmess" && server.rawUri.startsWith("vmess://", ignoreCase = true)) {
@@ -394,7 +475,7 @@ object XrayConfigGenerator {
                     }
                 }
             }
-            if (settings.muxEnabled && proto != "vless") {
+            if (settings.muxEnabled && proto != "vless" && proto != "hysteria" && proto != "hysteria2") {
                 putJsonObject("mux") {
                     put("enabled", true)
                     put("concurrency", 8)

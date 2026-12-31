@@ -58,6 +58,13 @@ object CoreBridge {
         }
     }
 
+    fun measureOutboundDelay(xrayJsonConfig: String, testUrl: String = "https://www.gstatic.com/generate_204"): Int {
+        return runCatching {
+            val ms = Libv2ray.measureOutboundDelay(xrayJsonConfig, testUrl.ifBlank { "https://www.gstatic.com/generate_204" })
+            if (ms > 0L) ms.toInt() else -1
+        }.getOrDefault(-1)
+    }
+
     fun stopCore() {
         runCatching {
             if (controller?.isRunning == true) {

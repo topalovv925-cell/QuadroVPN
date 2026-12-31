@@ -4,6 +4,7 @@
     import android.app.NotificationChannel
     import android.app.NotificationManager
     import android.app.PendingIntent
+import android.content.pm.ServiceInfo
     import android.content.BroadcastReceiver
     import android.content.Context
     import android.content.Intent
@@ -91,7 +92,16 @@
             _state.value = ConnectionState.CONNECTING
             _activeServerName.value = server.name
             createNotificationChannel()
-            startForeground(NOTIF_ID, buildNotification("Подключение к ${server.name}..."))
+            TunnelLogStore.log(LogLevel.INFO, "SERVICE", "startTunnel: ${server.name} (${server.protocol}/${server.transport}/${server.security})")
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, buildNotification("Подключение к ${server.name}..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, buildNotification("Подключение к ${server.name}..."))
+            }
+        }.onFailure { err ->
+            TunnelLogStore.log(LogLevel.ERROR, "SERVICE", "startForeground failed: ${err.message}")
+        }
 
             serviceScope.launch {
                 try {

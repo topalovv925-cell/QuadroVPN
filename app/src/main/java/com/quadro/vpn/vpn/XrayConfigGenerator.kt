@@ -147,45 +147,100 @@
         }
 
         private fun buildProxyOutbound(server: ServerConfig, settings: AppSettings): JsonObject {
-            val uri = runCatching { Uri.parse(server.rawUri) }.getOrNull()
-            val userId = uri?.userInfo ?: ""
-            return buildJsonObject {
-                put("tag", "proxy")
-                put("protocol", server.protocol.lowercase())
-                putJsonObject("settings") {
-                    putJsonArray("vnext") {
-                        addJsonObject {
-                            put("address", server.host)
-                            put("port", server.port)
-                            putJsonArray("users") {
-                                addJsonObject {
-                                    put("id", userId)
-                                    put("encryption", uri?.getQueryParameter("encryption") ?: "none")
-                                    uri?.getQueryParameter("flow")?.let { put("flow", it) }
+        val uri = runCatching { Uri.parse(server.rawUri) }.getOrNull()
+        val userInfo = uri?.userInfo ?: ""
+        val proto = server.protocol.lowercase()
+        val net = server.transport.lowercase().ifBlank { "tcp" }
+        val sec = server.security.lowercase().ifBlank { "none" }
+        val sni = uri?.getQueryParameter("sni") ?: uri?.getQueryParameter("peer") ?: server.host
+        val fp = uri?.getQueryParameter("fp") ?: "chrome"
+
+        return buildJsonObject {
+            put("tag", "proxy")
+            put("protocol", proto)
+            putJsonObject("settings") {
+                when (proto) {
+                    "trojan" -> {
+                        putJsonArray("servers") {
+                            addJsonObject {
+                                put("address", server.host)
+                                put("port", server.port)
+                                put("password", userInfo)
+                            }
+                        }
+                    }
+                    "shadowsocks" -> {
+                        val method = userInfo.substringBefore(":").ifBlank { "aes-256-gcm" }
+                        val pass = userInfo.substringAfter(":", "")
+                        putJsonArray("servers") {
+                            addJsonObject {
+                                put("address", server.host)
+                                put("port", server.port)
+                                put("method", method)
+                                put("password", pass)
+                            }
+                        }
+                    }
+                    else -> {
+                        putJsonArray("vnext") {
+                            addJsonObject {
+                                put("address", server.host)
+                                put("port", server.port)
+                                putJsonArray("users") {
+                                    addJsonObject {
+                                        put("id", userInfo)
+                                        put("encryption", uri?.getQueryParameter("encryption") ?: "none")
+                                        if (proto == "vmess") {
+                                            put("alterId", 0)
+                                            put("security", "auto")
+                                        }
+                                        uri?.getQueryParameter("flow")?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                putJsonObject("streamSettings") {
-                    put("network", server.transport.lowercase())
-                    put("security", server.security.lowercase())
-                    if (server.security.equals("REALITY", ignoreCase = true)) {
-                        putJsonObject("realitySettings") {
-                            put("serverName", uri?.getQueryParameter("sni") ?: server.host)
-                            put("publicKey", uri?.getQueryParameter("pbk") ?: "")
-                            put("shortId", uri?.getQueryParameter("sid") ?: "")
-                            put("fingerprint", uri?.getQueryParameter("fp") ?: "chrome")
+            }
+            putJsonObject("streamSettings") {
+                put("network", net)
+                put("security", sec)
+                if (sec == "reality") {
+                    putJsonObject("realitySettings") {
+                        put("serverName", sni)
+                        put("publicKey", uri?.getQueryParameter("pbk") ?: "")
+                        put("shortId", uri?.getQueryParameter("sid") ?: "")
+                        put("fingerprint", fp)
+                        uri?.getQueryParameter("spx")?.takeIf { it.isNotBlank() }?.let { put("spiderX", it) }
+                    }
+                } else if (sec == "tls") {
+                    putJsonObject("tlsSettings") {
+                        put("serverName", sni)
+                        put("fingerprint", fp)
+                        if (uri?.getQueryParameter("allowInsecure") == "1") {
+                            put("allowInsecure", true)
                         }
                     }
                 }
-                if (settings.muxEnabled) {
-                    putJsonObject("mux") {
-                        put("enabled", true)
-                        put("concurrency", 8)
+                if (net == "ws") {
+                    putJsonObject("wsSettings") {
+                        put("path", uri?.getQueryParameter("path") ?: "/")
+                        uri?.getQueryParameter("host")?.takeIf { it.isNotBlank() }?.let { h ->
+                            putJsonObject("headers") { put("Host", h) }
+                        }
                     }
+                } else if (net == "grpc") {
+                    putJsonObject("grpcSettings") {
+                        put("serviceName", uri?.getQueryParameter("serviceName") ?: "")
+                    }
+                }
+            }
+            if (settings.muxEnabled && proto != "vless") {
+                putJsonObject("mux") {
+                    put("enabled", true)
+                    put("concurrency", 8)
                 }
             }
         }
     }
-    
+}

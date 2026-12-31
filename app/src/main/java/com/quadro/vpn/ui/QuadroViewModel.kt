@@ -83,6 +83,7 @@
         }
 
         fun toggleConnection() {
+        TunnelLogStore.log(LogLevel.INFO, "TUNNEL_VM", "Button tapped (state=${connectionState.value}, servers=${servers.value.size})")
             when (connectionState.value) {
                 ConnectionState.CONNECTED, ConnectionState.CONNECTING -> disconnect()
                 ConnectionState.DISCONNECTED -> connectSelected()
@@ -123,7 +124,13 @@
                 activeRouting?.let { putExtra(QuadroVpnService.EXTRA_ROUTING_JSON, json.encodeToString(it)) }
                 putExtra(QuadroVpnService.EXTRA_DNS_OVERRIDE, provider?.tunnelDnsOverride.orEmpty())
             }
+            runCatching {
+            TunnelLogStore.log(LogLevel.INFO, "TUNNEL_VM", "Starting service for ${server.name} (${server.protocol} ${server.transport} ${server.security})")
             ctx.startForegroundService(intent)
+        }.onFailure { err ->
+            TunnelLogStore.log(LogLevel.ERROR, "TUNNEL_VM", "startForegroundService failed: ${err.message}")
+            notify("Ошибка запуска VPN-сервиса: ${err.message}")
+        }
         }
 
         fun disconnect() {

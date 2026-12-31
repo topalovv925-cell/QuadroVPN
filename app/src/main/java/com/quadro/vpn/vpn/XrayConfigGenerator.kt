@@ -24,7 +24,7 @@
             val dnsServers = buildJsonArray {
                 val effectiveDns = dnsOverride.ifBlank { settings.tunnelDns }
                 when {
-                    effectiveDns.startsWith("http") || effectiveDns.matches(Regex("^\d+\.\d+\.\d+\.\d+$")) -> add(effectiveDns)
+                    effectiveDns.startsWith("http") || effectiveDns.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) -> add(effectiveDns)
                     effectiveDns.contains("Cloudflare") -> add("1.1.1.1")
                     effectiveDns.contains("Google") -> add("8.8.8.8")
                     effectiveDns.contains("AdGuard") -> add("94.140.14.14")

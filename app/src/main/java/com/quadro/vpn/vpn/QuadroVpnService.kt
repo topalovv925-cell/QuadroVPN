@@ -224,7 +224,7 @@
         }
 
         private fun resolveDnsIp(dns: String): String = when {
-            dns.matches(Regex("^\d+\.\d+\.\d+\.\d+$")) -> dns
+            dns.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) -> dns
             dns.contains("Google") -> "8.8.8.8"
             dns.contains("AdGuard") -> "94.140.14.14"
             else -> "1.1.1.1"

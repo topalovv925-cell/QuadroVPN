@@ -397,8 +397,7 @@
         }
 
         if (showExcludedDialog) {
-            var text by remember { mutableStateOf(settings.excludedCidrs.joinToString("
-")) }
+            var text by remember { mutableStateOf(settings.excludedCidrs.joinToString("\n")) }
             AlertDialog(
                 onDismissRequest = { showExcludedDialog = false },
                 containerColor = p.surface,

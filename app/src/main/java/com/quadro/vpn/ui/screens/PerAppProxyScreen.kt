@@ -170,8 +170,7 @@
                         }
                         OutlinedButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(settings.selectedAppPackages.joinToString("
-")))
+                                clipboard.setText(AnnotatedString(settings.selectedAppPackages.joinToString("\n")))
                                 vm.notify("Список пакетов скопирован")
                             },
                             modifier = Modifier.weight(1f),

@@ -42,8 +42,7 @@
             _logs.value = emptyList()
         }
 
-        fun exportAsText(): String = _logs.value.joinToString("
-") {
+        fun exportAsText(): String = _logs.value.joinToString("\n") {
             "${it.timestamp} [${it.level}/${it.tag}] ${it.message}"
         }
     }

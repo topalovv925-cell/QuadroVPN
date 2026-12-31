@@ -6,7 +6,7 @@ changed = []
 
 # 1. Rewrite XrayConfigGenerator.kt with native Xray TUN inbound, geoip/geosite-safe routing, and full protocol support
 gen_path = Path("app/src/main/java/com/quadro/vpn/vpn/XrayConfigGenerator.kt")
-gen_code = '''package com.quadro.vpn.vpn
+gen_code = r'''package com.quadro.vpn.vpn
 
 import android.net.Uri
 import android.util.Base64

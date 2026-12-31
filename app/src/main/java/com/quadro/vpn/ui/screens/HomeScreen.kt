@@ -52,6 +52,7 @@
         val connState by vm.connectionState.collectAsState()
         val speedText by vm.speedText.collectAsState()
         val connectedSince by vm.connectedSince.collectAsState()
+        val pingingServerIds by vm.pingingServerIds.collectAsState()
 
         val visibleProviders = remember(providers) { providers.filter { it.showOnHome } }
         val expandedState = remember { mutableStateMapOf<String, Boolean>() }
@@ -129,6 +130,7 @@
                     activeServerName = servers.find { it.id == selectedServerId }?.name,
                     elapsedText = elapsedText,
                     speedText = speedText,
+                    isPinging = pingingServerIds.isNotEmpty(),
                     onToggle = { vm.toggleConnection() }
                 )
             }
@@ -221,7 +223,8 @@
                             onSendToTv = { vm.notify("Код отправки на Android TV скопирован") },
                             onDelete = { vm.deleteProvider(provider.id) },
                             onOpenUrl = onOpenUrl,
-                            onSelectServer = { vm.selectServer(it) }
+                            onSelectServer = { vm.selectServer(it) },
+                            pingingServerIds = pingingServerIds
                         )
                     }
                 }
@@ -236,6 +239,7 @@
         activeServerName: String?,
         elapsedText: String,
         speedText: String,
+        isPinging: Boolean = false,
         onToggle: () -> Unit
     ) {
         val p = LocalQuadroPalette.current
@@ -285,7 +289,7 @@
                                 ConnectionState.CONNECTED -> "Защищено · $elapsedText"
                                 ConnectionState.CONNECTING -> "Подключение..."
                                 ConnectionState.DISCONNECTING -> "Отключение..."
-                                ConnectionState.DISCONNECTED -> "Нажмите для подключения"
+                                ConnectionState.DISCONNECTED -> if (isPinging) "Пинг серверов..." else "Нажмите для подключения"
                             },
                             color = p.textPrimary,
                             fontSize = 15.sp,
@@ -353,10 +357,10 @@
             Spacer(Modifier.height(14.dp))
             Text(
                 text = when (state) {
-                    ConnectionState.CONNECTED -> "Подключено · $elapsedText"
+                    ConnectionState.CONNECTED -> if (isPinging) "Пинг серверов..." else "Подключено · $elapsedText"
                     ConnectionState.CONNECTING -> "Установка туннеля..."
                     ConnectionState.DISCONNECTING -> "Разрыв соединения..."
-                    ConnectionState.DISCONNECTED -> "Нажмите для подключения"
+                    ConnectionState.DISCONNECTED -> if (isPinging) "Пинг серверов..." else "Нажмите для подключения"
                 },
                 color = if (isConnected) p.accent else p.textSecondary,
                 fontSize = 15.sp,

@@ -40,6 +40,7 @@
         val providers by vm.providers.collectAsState()
         val servers by vm.servers.collectAsState()
         val selectedServerId by vm.selectedServerId.collectAsState()
+        val pingingServerIds by vm.pingingServerIds.collectAsState()
 
         var searchQuery by remember { mutableStateOf("") }
         var selectedProtocol by remember { mutableStateOf("Все") }
@@ -182,7 +183,8 @@
                         onSendToTv = { vm.notify("Код отправки на TV скопирован") },
                         onDelete = { vm.deleteProvider(provider.id) },
                         onOpenUrl = onOpenUrl,
-                        onSelectServer = { vm.selectServer(it) }
+                        onSelectServer = { vm.selectServer(it) },
+                        pingingServerIds = pingingServerIds
                     )
                 }
 

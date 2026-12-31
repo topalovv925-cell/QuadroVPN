@@ -238,7 +238,8 @@
         onSendToTv: () -> Unit,
         onDelete: () -> Unit,
         onOpenUrl: (String) -> Unit,
-        onSelectServer: (String) -> Unit
+        onSelectServer: (String) -> Unit,
+        pingingServerIds: Set<String> = emptySet()
     ) {
         val p = LocalQuadroPalette.current
         var menuExpanded by remember { mutableStateOf(false) }
@@ -411,6 +412,7 @@
                                 server = server,
                                 selected = server.id == selectedServerId,
                                 pingDisplayMode = pingDisplayMode,
+                                isPinging = server.id in pingingServerIds,
                                 onClick = { onSelectServer(server.id) }
                             )
                         }
@@ -425,6 +427,7 @@
         server: ServerConfig,
         selected: Boolean,
         pingDisplayMode: PingDisplayMode,
+        isPinging: Boolean = false,
         onClick: () -> Unit
     ) {
         val p = LocalQuadroPalette.current
@@ -470,13 +473,21 @@
                 }
             }
             Spacer(Modifier.width(8.dp))
-            PingBadge(pingMs = server.pingMs, mode = pingDisplayMode)
+            PingBadge(pingMs = server.pingMs, mode = pingDisplayMode, isPinging = isPinging)
         }
     }
 
     @Composable
-    fun PingBadge(pingMs: Int?, mode: PingDisplayMode) {
+    fun PingBadge(pingMs: Int?, mode: PingDisplayMode, isPinging: Boolean = false) {
         val p = LocalQuadroPalette.current
+        if (isPinging) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = p.accent
+            )
+            return
+        }
         val (color, label) = when {
             pingMs == null -> p.textSecondary to "—"
             pingMs < 0 -> p.danger to "n/a"

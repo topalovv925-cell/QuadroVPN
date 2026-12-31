@@ -55,6 +55,9 @@
         private val _isBusy = MutableStateFlow(false)
         val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+    private val _pingingServerIds = MutableStateFlow<Set<String>>(emptySet())
+    val pingingServerIds: StateFlow<Set<String>> = _pingingServerIds.asStateFlow()
+
         private val _vpnPermissionRequest = MutableSharedFlow<Intent>()
         val vpnPermissionRequest: SharedFlow<Intent> = _vpnPermissionRequest.asSharedFlow()
 
@@ -200,6 +203,7 @@
                         }
                     }
                 } finally {
+                    _pingingServerIds.value = emptySet()
                     _isBusy.value = false
                 }
             }
@@ -282,6 +286,7 @@
                 _isBusy.value = true
                 try {
                     val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }
+                    _pingingServerIds.value = targetList.map { it.id }.toSet()
                     val provider = providerId?.let { id -> providers.value.find { it.id == id } }
                     val protoName = provider?.pingProtocol ?: settings.value.globalPingProtocol
                     val proto = runCatching { PingProtocol.valueOf(protoName) }.getOrDefault(PingProtocol.QUADRO_PING)

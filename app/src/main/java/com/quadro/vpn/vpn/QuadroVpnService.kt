@@ -146,7 +146,7 @@
                     }
 
                     val xrayJson = XrayConfigGenerator.generate(server, settings, routing, dnsOverride)
-CoreBridge.init(this)
+CoreBridge.init(this@QuadroVpnService)
                     CoreBridge.startCore(xrayJson, tunFd).getOrThrow()
 
                     _state.value = ConnectionState.CONNECTED

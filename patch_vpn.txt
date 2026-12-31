@@ -4,180 +4,204 @@ import subprocess
 
 changed = []
 
-# 1. QuadroViewModel.kt — expose pingingServerIds StateFlow and populate it during pingProvider
+# 1. CoreBridge.kt — make init() idempotent so Ping can safely initialize Libv2ray before first VPN connect
+cb_path = Path("app/src/main/java/com/quadro/vpn/vpn/CoreBridge.kt")
+cb = cb_path.read_text(encoding="utf-8")
+orig_cb = cb
+if "private var initialized = false" not in cb:
+    cb = cb.replace(
+        "private var controller: CoreController? = null",
+        "private var controller: CoreController? = null\n    @Volatile\n    private var initialized = false",
+        1,
+    )
+    cb = cb.replace(
+        "    fun init(context: Context) {\n        runCatching {",
+        "    fun init(context: Context) {\n        if (initialized) return\n        runCatching {",
+        1,
+    )
+    cb = cb.replace(
+        'TunnelLogStore.log(LogLevel.INFO, "CORE", "Loaded Xray version: ${Libv2ray.checkVersionX()}")',
+        'initialized = true\n            TunnelLogStore.log(LogLevel.INFO, "CORE", "Loaded Xray version: ${Libv2ray.checkVersionX()}")',
+        1,
+    )
+if cb != orig_cb:
+    cb_path.write_text(cb, encoding="utf-8")
+    changed.append(str(cb_path))
+
+# 2. PingEngine.kt — enforce hard 4s non-blocking timeout on native Libv2ray.measureOutboundDelay using a daemon executor
+ping_path = Path("app/src/main/java/com/quadro/vpn/core/network/PingEngine.kt")
+ping_code = r'''package com.quadro.vpn.core.network
+
+import com.quadro.vpn.core.model.PingProtocol
+import com.quadro.vpn.core.model.ServerConfig
+import com.quadro.vpn.vpn.CoreBridge
+import com.quadro.vpn.vpn.XrayConfigGenerator
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+object PingEngine {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+
+    private val xrayPingExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "quadro-xray-ping").apply { isDaemon = true }
+    }
+
+    suspend fun pingServer(
+        server: ServerConfig,
+        protocol: PingProtocol,
+        testUrl: String = "https://www.gstatic.com/generate_204",
+        timeoutMs: Int = 3500
+    ): Int = withContext(Dispatchers.IO) {
+        if (server.host.isBlank() || server.host == "custom.json") return@withContext -1
+        val protoLower = server.protocol.lowercase()
+        val effectiveUrl = testUrl.ifBlank { "https://www.gstatic.com/generate_204" }
+
+        // Hysteria2 / QUIC / UDP protocols cannot be tested with TCP connect; use Xray real outbound delay with hard 4s timeout
+        if (protoLower == "hysteria2" || protoLower == "hysteria" || protoLower == "hy2") {
+            return@withContext xrayDelayPing(server, effectiveUrl, timeoutMs.coerceAtLeast(4000).toLong())
+        }
+
+        return@withContext when (protocol) {
+            PingProtocol.TCP_CONNECT, PingProtocol.QUADRO_PING -> tcpPing(server.host, server.port, timeoutMs)
+            PingProtocol.HTTP_GET -> httpPing(effectiveUrl, "GET")
+            PingProtocol.HTTP_HEAD -> httpPing(effectiveUrl, "HEAD")
+        }
+    }
+
+    private suspend fun xrayDelayPing(server: ServerConfig, testUrl: String, timeoutMs: Long): Int {
+        val deferred = CompletableDeferred<Int>()
+        xrayPingExecutor.execute {
+            val ms = runCatching {
+                val cfg = XrayConfigGenerator.generateForPing(server)
+                CoreBridge.measureOutboundDelay(cfg, testUrl)
+            }.getOrDefault(-1)
+            deferred.complete(ms)
+        }
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: -1
+    }
+
+    private fun tcpPing(host: String, port: Int, timeoutMs: Int): Int {
+        return try {
+            val start = System.nanoTime()
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+            }
+            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private fun httpPing(url: String, method: String): Int {
+        return try {
+            val start = System.nanoTime()
+            val req = Request.Builder().url(url).method(method, null).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful || resp.code == 204) {
+                    ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
+                } else -1
+            }
+        } catch (_: Exception) {
+            -1
+        }
+    }
+}
+'''
+if ping_path.read_text(encoding="utf-8") != ping_code:
+    ping_path.write_text(ping_code, encoding="utf-8")
+    changed.append(str(ping_path))
+
+# 3. QuadroViewModel.kt — incremental per-server live ping updates + immediate spinner removal + hard timeout
 vm_path = Path("app/src/main/java/com/quadro/vpn/ui/QuadroViewModel.kt")
 vm = vm_path.read_text(encoding="utf-8")
 orig_vm = vm
 
-if "val pingingServerIds:" not in vm:
+if "import com.quadro.vpn.vpn.CoreBridge" not in vm:
     vm = vm.replace(
-        "val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()",
-        "val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()\n\n    private val _pingingServerIds = MutableStateFlow<Set<String>>(emptySet())\n    val pingingServerIds: StateFlow<Set<String>> = _pingingServerIds.asStateFlow()",
+        "import com.quadro.vpn.vpn.QuadroVpnService",
+        "import com.quadro.vpn.vpn.CoreBridge\n    import com.quadro.vpn.vpn.QuadroVpnService\n    import kotlinx.coroutines.Job\n    import kotlinx.coroutines.withTimeoutOrNull",
         1,
     )
 
-if "_pingingServerIds.value = targetList.map" not in vm:
+if "_livePingOverrides" not in vm:
     vm = vm.replace(
-        "val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }",
-        "val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }\n                    _pingingServerIds.value = targetList.map { it.id }.toSet()",
+        "val servers: StateFlow<List<ServerConfig>> = repo.serversFlow\n            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())",
+        """private val _livePingOverrides = MutableStateFlow<Map<String, Int>>(emptyMap())
+        private var pingJob: Job? = null
+
+        val servers: StateFlow<List<ServerConfig>> = combine(repo.serversFlow, _livePingOverrides) { list, overrides ->
+            if (overrides.isEmpty()) list else list.map { srv -> overrides[srv.id]?.let { srv.copy(pingMs = it) } ?: srv }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())""",
         1,
     )
-    vm = vm.replace(
-        "                } finally {\n                    _isBusy.value = false\n                }",
-        "                } finally {\n                    _pingingServerIds.value = emptySet()\n                    _isBusy.value = false\n                }",
-        1,
-    )
-    # Fallback for 4-space indentation if formatted differently
-    if "_pingingServerIds.value = emptySet()" not in vm:
-        vm = vm.replace(
-            "} finally {\n            _isBusy.value = false",
-            "} finally {\n            _pingingServerIds.value = emptySet()\n            _isBusy.value = false",
-            1,
-        )
+
+# Replace pingProvider(...) cleanly
+start_marker = "fun pingProvider(providerId: String? = null) {"
+end_marker = "fun regenerateSocksCredentials() {"
+if start_marker in vm and end_marker in vm:
+    s_idx = vm.index(start_marker)
+    e_idx = vm.index(end_marker)
+    new_ping_fn = '''fun pingProvider(providerId: String? = null) {
+            pingJob?.cancel()
+            pingJob = viewModelScope.launch {
+                _isBusy.value = true
+                CoreBridge.init(getApplication())
+                val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }
+                val targetIds = targetList.map { it.id }.toSet()
+                _pingingServerIds.value = targetIds
+                try {
+                    val provider = providerId?.let { id -> providers.value.find { it.id == id } }
+                    val protoName = provider?.pingProtocol ?: settings.value.globalPingProtocol
+                    val proto = runCatching { PingProtocol.valueOf(protoName) }.getOrDefault(PingProtocol.QUADRO_PING)
+                    val url = provider?.pingUrl ?: settings.value.globalPingUrl
+
+                    val results = targetList.map { srv ->
+                        async {
+                            val ms = withTimeoutOrNull(4500L) {
+                                PingEngine.pingServer(srv, proto, url, timeoutMs = 3500)
+                            } ?: -1
+                            _livePingOverrides.update { it + (srv.id to ms) }
+                            _pingingServerIds.update { it - srv.id }
+                            srv.id to ms
+                        }
+                    }.awaitAll().toMap()
+
+                    val updated = repo.serversFlow.first().map { srv ->
+                        results[srv.id]?.let { srv.copy(pingMs = it) } ?: srv
+                    }
+                    repo.saveServers(updated)
+                    _livePingOverrides.value = emptyMap()
+                    TunnelLogStore.log(LogLevel.INFO, "PING", "Tested ${results.size} server(s) via ${proto.label}")
+                    notify("Пинг завершён (${results.size})")
+                } finally {
+                    _pingingServerIds.value = emptySet()
+                    _isBusy.value = false
+                }
+            }
+        }
+
+        '''
+    vm = vm[:s_idx] + new_ping_fn + vm[e_idx:]
 
 if vm != orig_vm:
     vm_path.write_text(vm, encoding="utf-8")
     changed.append(str(vm_path))
 
-# 2. QuadroComponents.kt — add rotating CircularProgressIndicator in PingBadge when isPinging == true
-comp_path = Path("app/src/main/java/com/quadro/vpn/ui/components/QuadroComponents.kt")
-comp = comp_path.read_text(encoding="utf-8")
-orig_comp = comp
-
-if "pingingServerIds: Set<String> = emptySet()" not in comp:
-    comp = comp.replace(
-        "onSelectServer: (String) -> Unit\n    )",
-        "onSelectServer: (String) -> Unit,\n        pingingServerIds: Set<String> = emptySet()\n    )",
-        1,
-    )
-    if "pingingServerIds: Set<String> = emptySet()" not in comp:
-        comp = comp.replace(
-            "onSelectServer: (String) -> Unit\n)",
-            "onSelectServer: (String) -> Unit,\n    pingingServerIds: Set<String> = emptySet()\n)",
-            1,
-        )
-
-if "isPinging = server.id in pingingServerIds" not in comp:
-    comp = comp.replace(
-        "pingDisplayMode = pingDisplayMode,\n                                onClick = { onSelectServer(server.id) }",
-        "pingDisplayMode = pingDisplayMode,\n                                isPinging = server.id in pingingServerIds,\n                                onClick = { onSelectServer(server.id) }",
-        1,
-    )
-    if "isPinging = server.id in pingingServerIds" not in comp:
-        comp = comp.replace(
-            "pingDisplayMode = pingDisplayMode,\n                            onClick = { onSelectServer(server.id) }",
-            "pingDisplayMode = pingDisplayMode,\n                            isPinging = server.id in pingingServerIds,\n                            onClick = { onSelectServer(server.id) }",
-            1,
-        )
-
-if "isPinging: Boolean = false" not in comp:
-    comp = comp.replace(
-        "pingDisplayMode: PingDisplayMode,\n        onClick: () -> Unit",
-        "pingDisplayMode: PingDisplayMode,\n        isPinging: Boolean = false,\n        onClick: () -> Unit",
-        1,
-    )
-    if "isPinging: Boolean = false" not in comp:
-        comp = comp.replace(
-            "pingDisplayMode: PingDisplayMode,\n    onClick: () -> Unit",
-            "pingDisplayMode: PingDisplayMode,\n    isPinging: Boolean = false,\n    onClick: () -> Unit",
-            1,
-        )
-
-if "PingBadge(pingMs = server.pingMs, mode = pingDisplayMode, isPinging = isPinging)" not in comp:
-    comp = comp.replace(
-        "PingBadge(pingMs = server.pingMs, mode = pingDisplayMode)",
-        "PingBadge(pingMs = server.pingMs, mode = pingDisplayMode, isPinging = isPinging)",
-        1,
-    )
-
-if "fun PingBadge(pingMs: Int?, mode: PingDisplayMode, isPinging: Boolean = false)" not in comp:
-    comp = comp.replace(
-        "fun PingBadge(pingMs: Int?, mode: PingDisplayMode) {\n        val p = LocalQuadroPalette.current",
-        "fun PingBadge(pingMs: Int?, mode: PingDisplayMode, isPinging: Boolean = false) {\n        val p = LocalQuadroPalette.current\n        if (isPinging) {\n            CircularProgressIndicator(\n                modifier = Modifier.size(16.dp),\n                strokeWidth = 2.dp,\n                color = p.accent\n            )\n            return\n        }",
-        1,
-    )
-    if "fun PingBadge(pingMs: Int?, mode: PingDisplayMode, isPinging: Boolean = false)" not in comp:
-        comp = comp.replace(
-            "fun PingBadge(pingMs: Int?, mode: PingDisplayMode) {\n    val p = LocalQuadroPalette.current",
-            "fun PingBadge(pingMs: Int?, mode: PingDisplayMode, isPinging: Boolean = false) {\n    val p = LocalQuadroPalette.current\n    if (isPinging) {\n        CircularProgressIndicator(\n            modifier = Modifier.size(16.dp),\n            strokeWidth = 2.dp,\n            color = p.accent\n        )\n        return\n    }",
-            1,
-        )
-
-if comp != orig_comp:
-    comp_path.write_text(comp, encoding="utf-8")
-    changed.append(str(comp_path))
-
-# 3. HomeScreen.kt — pass pingingServerIds to ProviderCard and show "Пинг серверов..." in hero status
-home_path = Path("app/src/main/java/com/quadro/vpn/ui/screens/HomeScreen.kt")
-home = home_path.read_text(encoding="utf-8")
-orig_home = home
-
-if "vm.pingingServerIds.collectAsState()" not in home:
-    home = home.replace(
-        "val connectedSince by vm.connectedSince.collectAsState()",
-        "val connectedSince by vm.connectedSince.collectAsState()\n        val pingingServerIds by vm.pingingServerIds.collectAsState()",
-        1,
-    )
-
-if "isPinging = pingingServerIds.isNotEmpty()" not in home:
-    home = home.replace(
-        "speedText = speedText,\n                    onToggle = { vm.toggleConnection() }",
-        "speedText = speedText,\n                    isPinging = pingingServerIds.isNotEmpty(),\n                    onToggle = { vm.toggleConnection() }",
-        1,
-    )
-    home = home.replace(
-        "speedText: String,\n        onToggle: () -> Unit",
-        "speedText: String,\n        isPinging: Boolean = false,\n        onToggle: () -> Unit",
-        1,
-    )
-    home = home.replace(
-        'ConnectionState.DISCONNECTED -> "Нажмите для подключения"',
-        'ConnectionState.DISCONNECTED -> if (isPinging) "Пинг серверов..." else "Нажмите для подключения"',
-    )
-    home = home.replace(
-        'ConnectionState.CONNECTED -> "Подключено · $elapsedText"',
-        'ConnectionState.CONNECTED -> if (isPinging) "Пинг серверов..." else "Подключено · $elapsedText"',
-        1,
-    )
-
-if "pingingServerIds = pingingServerIds" not in home:
-    home = home.replace(
-        "onSelectServer = { vm.selectServer(it) }\n                        )",
-        "onSelectServer = { vm.selectServer(it) },\n                            pingingServerIds = pingingServerIds\n                        )",
-        1,
-    )
-
-if home != orig_home:
-    home_path.write_text(home, encoding="utf-8")
-    changed.append(str(home_path))
-
-# 4. ServersScreen.kt — pass pingingServerIds to ProviderCard
-srv_path = Path("app/src/main/java/com/quadro/vpn/ui/screens/ServersScreen.kt")
-srv = srv_path.read_text(encoding="utf-8")
-orig_srv = srv
-
-if "vm.pingingServerIds.collectAsState()" not in srv:
-    srv = srv.replace(
-        "val selectedServerId by vm.selectedServerId.collectAsState()",
-        "val selectedServerId by vm.selectedServerId.collectAsState()\n        val pingingServerIds by vm.pingingServerIds.collectAsState()",
-        1,
-    )
-
-if "pingingServerIds = pingingServerIds" not in srv:
-    srv = srv.replace(
-        "onSelectServer = { vm.selectServer(it) }\n                    )",
-        "onSelectServer = { vm.selectServer(it) },\n                        pingingServerIds = pingingServerIds\n                    )",
-        1,
-    )
-
-if srv != orig_srv:
-    srv_path.write_text(srv, encoding="utf-8")
-    changed.append(str(srv_path))
-
 if changed:
     subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
     subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
     subprocess.run(["git", "add"] + changed, check=True)
-    subprocess.run(["git", "commit", "-m", "Add rotating ping spinner indicator per server row [skip ci]"], check=False)
+    subprocess.run(["git", "commit", "-m", "Fix hanging ping spinners with per-server live updates and hard timeout [skip ci]"], check=False)
     subprocess.run(["git", "push", "origin", "main"], check=False)
 print("Patched files:", changed)

@@ -1,18 +1,37 @@
-# Quadro VPN — Android Client
+<p align="center">
+  <img src="2645.png" width="128" alt="Quadro VPN" />
+</p>
 
-Готовый Android-клиент **Quadro** (Kotlin + Jetpack Compose + Material 3) с фирменным оформлением «Чёрное золото» на базе логотипа Quadro VPN и полной архитектурой под импорт конфигураций и подписок.
+<h1 align="center">Quadro VPN</h1>
 
-## Что реализовано
-- **Импорт конфигов и подписок**: `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://` / `hy2://`, `tuic://`, `wg://`, сырой JSON (Xray/sing-box), HTTP/HTTPS-подписки с разбором заголовков `subscription-userinfo`, `profile-title`, `support-url`, `profile-web-page-url`, `announce`, а также ручной ввод **SSTP** и **OpenConnect**.
-- **Главный экран и Серверы**: кнопка подключения в классическом и компактном стилях, опция закрепления кнопки, мониторинг памяти, карточки провайдеров с трафиком/сроком/объявлениями, фильтрация по протоколам, поиск, сортировка, пинг-тестер (`Quadro Ping`, `TCP Connect`, `HTTP GET`, `HTTP HEAD`) и быстрая панель импорта.
-- **Полный набор настроек**:
-  - Прокси по приложениям (Обход / Только через туннель, скрытие системных, поиск, импорт/экспорт списка пакетов).
-  - Оформление (Золотая по умолчанию, Авто, Изумрудная, Светлая, Тёмная, Material You, AMOLED чёрный, Праздничное оформление с гирляндой и снегом, масштаб текста, стиль подключения, 10 языков, 8 вариантов иконки приложения на основе логотипа Quadro, виброотклик).
-  - Соединение (плитка в шторке Android, автоподключение, автозапуск при загрузке, Kill Switch, LAN, Hotspot-доступ, LAN через прокси).
-  - Туннель (TUN + Proxy / TUN / Proxy, профили маршрутизации, скорость в уведомлении, WakeLock, DPI-фрагментация, Mux, тип IP, DNS, MTU, лимит памяти, proxy-only, SOCKS5/HTTP авторизация, блокировка UDP, routeOnly).
-  - Провайдеры и Пинг, О приложении (версии, устройство, HWID), Схемы URL (`quadro://connect`, `quadro://import/{base64}` и др. с реальным обработчиком в `MainActivity`), Резервное копирование (экспорт/импорт JSON, QR-код, копирование ссылки), Расширенные настройки (таймауты, TCP/UDP лимиты, Sniffing, исключённые CIDR, хранение логов), Логи туннеля с поиском и экспортом.
+<p align="center">
+  Современный Android VPN-клиент на базе <strong>Xray-core v26.11.9</strong> (Kotlin + Jetpack Compose)
+</p>
 
-## Сборка и подключение нативного Xray-core
-1. Откройте папку `QuadroVPN` в **Android Studio (Ladybug / Meerkat+)** с JDK 17.
-2. Дождитесь синхронизации Gradle и запустите `app` на устройстве или эмуляторе Android 8.0+ (API 26+).
-3. Для реального шифрованного туннелирования через Xray-core положите собранный `libv2ray.aar` / `libxray.aar` (например, из `AndroidLibXrayLite`) в `app/libs/` и подключите его в `vpn/CoreBridge.kt` — генератор Xray JSON (`XrayConfigGenerator.kt`) и `QuadroVpnService.kt` уже полностью подготовлены.
+<p align="center">
+  <a href="https://github.com/topalovv925-cell/QuadroVPN/releases/latest">
+    <img src="https://img.shields.io/badge/Скачать%20APK-Последний%20релиз-D4AF37?style=for-the-badge&logo=android&logoColor=black" alt="Скачать Quadro VPN APK" />
+  </a>
+</p>
+
+---
+
+## Скачать и установить
+
+1. Перейдите на страницу **[последнего релиза](https://github.com/topalovv925-cell/QuadroVPN/releases/latest)** (аккаунт GitHub не требуется).
+2. Скачайте подходящий APK-файл:
+   - **`QuadroVPN-arm64-v8a.apk`** — рекомендуемый облегчённый вариант для большинства современных Android-смартфонов.
+   - **`QuadroVPN-universal.apk`** — универсальная сборка для любых устройств и архитектур.
+3. Установите APK на телефон (при необходимости разрешите установку из неизвестных источников) и импортируйте подписку URL, ссылку конфигурации или JSON.
+
+## Возможности
+
+- **Ядро Xray-core v26.11.9 (`AndroidLibXrayLite`):** нативный `tun`-режим без сторонних прослоек.
+- **Протоколы:** `VLESS` (TCP / WS / gRPC / HTTPUpgrade / XHTTP + **REALITY** / TLS), `Hysteria2` (+ Salamander), `VMess`, `Trojan`, `Shadowsocks`.
+- **Quadro Ping:** быстрая построчная проверка задержки с живым обновлением `ms` и реальным UDP/QUIC-пингом для Hysteria2.
+- **Гибкая маршрутизация и прокси:** раздельное туннелирование по приложениям (Per-App Proxy), профили маршрутизации, настройка DNS и MTU, локальный SOCKS5/HTTP-прокси.
+- **Персонализация:** тёмная тема **Obsidian Gold**, 8 сменных иконок приложения, 10 языков интерфейса, резервное копирование и экспорт/импорт по QR-коду, подробные логи туннеля.
+
+## Автоматический выпуск новых версий
+
+Сборка и публикация APK настроены через **GitHub Actions** (`.github/workflows/build-apk.yml`). Чтобы выпустить новую версию, создайте тег вида `v1.0.1` — GitHub автоматически соберёт `arm64-v8a`, `armeabi-v7a` и `universal` APK и прикрепит их к новому релизу в разделе **Releases**.

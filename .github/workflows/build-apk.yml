@@ -2,6 +2,7 @@ name: Build Quadro VPN APK
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 permissions:
   contents: write
@@ -25,8 +26,39 @@ jobs:
           gradle-version: '8.9'
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
+      - name: Prepare Release APKs
+        run: |
+          mkdir -p release_apks
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            [ -f "$apk" ] || continue
+            base=$(basename "$apk")
+            if echo "$base" | grep -q "arm64-v8a"; then
+              cp "$apk" release_apks/QuadroVPN-arm64-v8a.apk
+            elif echo "$base" | grep -q "armeabi-v7a"; then
+              cp "$apk" release_apks/QuadroVPN-armeabi-v7a.apk
+            elif echo "$base" | grep -q "universal"; then
+              cp "$apk" release_apks/QuadroVPN-universal.apk
+            else
+              cp "$apk" release_apks/QuadroVPN.apk
+            fi
+          done
+          ls -lh release_apks/
+      - name: Upload Quadro VPN APK
+        uses: actions/upload-artifact@v4
         with:
           name: QuadroVPN-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: release_apks/*.apk
           retention-days: 30
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          name: "Quadro VPN ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}"
+          body: |
+            Автоматическая сборка Quadro VPN для Android.
+
+            Доступные файлы:
+            - `QuadroVPN-arm64-v8a.apk` — для современных телефонов
+            - `QuadroVPN-universal.apk` — универсальный
+          files: release_apks/*.apk
+          make_latest: true

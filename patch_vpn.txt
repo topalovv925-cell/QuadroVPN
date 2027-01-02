@@ -4,204 +4,76 @@ import subprocess
 
 changed = []
 
-# 1. CoreBridge.kt — make init() idempotent so Ping can safely initialize Libv2ray before first VPN connect
-cb_path = Path("app/src/main/java/com/quadro/vpn/vpn/CoreBridge.kt")
-cb = cb_path.read_text(encoding="utf-8")
-orig_cb = cb
-if "private var initialized = false" not in cb:
-    cb = cb.replace(
-        "private var controller: CoreController? = null",
-        "private var controller: CoreController? = null\n    @Volatile\n    private var initialized = false",
-        1,
-    )
-    cb = cb.replace(
-        "    fun init(context: Context) {\n        runCatching {",
-        "    fun init(context: Context) {\n        if (initialized) return\n        runCatching {",
-        1,
-    )
-    cb = cb.replace(
-        'TunnelLogStore.log(LogLevel.INFO, "CORE", "Loaded Xray version: ${Libv2ray.checkVersionX()}")',
-        'initialized = true\n            TunnelLogStore.log(LogLevel.INFO, "CORE", "Loaded Xray version: ${Libv2ray.checkVersionX()}")',
-        1,
-    )
-if cb != orig_cb:
-    cb_path.write_text(cb, encoding="utf-8")
-    changed.append(str(cb_path))
+# 1. Enable ABI splits in app/build.gradle.kts (arm64-v8a, armeabi-v7a, universal)
+gradle_path = Path("app/build.gradle.kts")
+gradle = gradle_path.read_text(encoding="utf-8")
+orig_gradle = gradle
 
-# 2. PingEngine.kt — enforce hard 4s non-blocking timeout on native Libv2ray.measureOutboundDelay using a daemon executor
-ping_path = Path("app/src/main/java/com/quadro/vpn/core/network/PingEngine.kt")
-ping_code = r'''package com.quadro.vpn.core.network
-
-import com.quadro.vpn.core.model.PingProtocol
-import com.quadro.vpn.core.model.ServerConfig
-import com.quadro.vpn.vpn.CoreBridge
-import com.quadro.vpn.vpn.XrayConfigGenerator
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-
-object PingEngine {
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .build()
-
-    private val xrayPingExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "quadro-xray-ping").apply { isDaemon = true }
-    }
-
-    suspend fun pingServer(
-        server: ServerConfig,
-        protocol: PingProtocol,
-        testUrl: String = "https://www.gstatic.com/generate_204",
-        timeoutMs: Int = 3500
-    ): Int = withContext(Dispatchers.IO) {
-        if (server.host.isBlank() || server.host == "custom.json") return@withContext -1
-        val protoLower = server.protocol.lowercase()
-        val effectiveUrl = testUrl.ifBlank { "https://www.gstatic.com/generate_204" }
-
-        // Hysteria2 / QUIC / UDP protocols cannot be tested with TCP connect; use Xray real outbound delay with hard 4s timeout
-        if (protoLower == "hysteria2" || protoLower == "hysteria" || protoLower == "hy2") {
-            return@withContext xrayDelayPing(server, effectiveUrl, timeoutMs.coerceAtLeast(4000).toLong())
-        }
-
-        return@withContext when (protocol) {
-            PingProtocol.TCP_CONNECT, PingProtocol.QUADRO_PING -> tcpPing(server.host, server.port, timeoutMs)
-            PingProtocol.HTTP_GET -> httpPing(effectiveUrl, "GET")
-            PingProtocol.HTTP_HEAD -> httpPing(effectiveUrl, "HEAD")
+if "splits {" not in gradle:
+    splits_block = """    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
         }
     }
 
-    private suspend fun xrayDelayPing(server: ServerConfig, testUrl: String, timeoutMs: Long): Int {
-        val deferred = CompletableDeferred<Int>()
-        xrayPingExecutor.execute {
-            val ms = runCatching {
-                val cfg = XrayConfigGenerator.generateForPing(server)
-                CoreBridge.measureOutboundDelay(cfg, testUrl)
-            }.getOrDefault(-1)
-            deferred.complete(ms)
-        }
-        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: -1
-    }
+    compileOptions {"""
+    gradle = gradle.replace("    compileOptions {", splits_block, 1)
 
-    private fun tcpPing(host: String, port: Int, timeoutMs: Int): Int {
-        return try {
-            val start = System.nanoTime()
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
-            }
-            ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
-        } catch (_: Exception) {
-            -1
-        }
-    }
+if gradle != orig_gradle:
+    gradle_path.write_text(gradle, encoding="utf-8")
+    changed.append(str(gradle_path))
 
-    private fun httpPing(url: String, method: String): Int {
-        return try {
-            val start = System.nanoTime()
-            val req = Request.Builder().url(url).method(method, null).build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful || resp.code == 204) {
-                    ((System.nanoTime() - start) / 1_000_000L).toInt().coerceAtLeast(1)
-                } else -1
-            }
-        } catch (_: Exception) {
-            -1
-        }
-    }
-}
+# 2. Update README.md with Quadro logo, public download button to Releases, features, and install guide
+readme_path = Path("README.md")
+readme_content = r'''<p align="center">
+  <img src="2645.png" width="128" alt="Quadro VPN" />
+</p>
+
+<h1 align="center">Quadro VPN</h1>
+
+<p align="center">
+  Современный Android VPN-клиент на базе <strong>Xray-core v26.11.9</strong> (Kotlin + Jetpack Compose)
+</p>
+
+<p align="center">
+  <a href="https://github.com/topalovv925-cell/QuadroVPN/releases/latest">
+    <img src="https://img.shields.io/badge/Скачать%20APK-Последний%20релиз-D4AF37?style=for-the-badge&logo=android&logoColor=black" alt="Скачать Quadro VPN APK" />
+  </a>
+</p>
+
+---
+
+## Скачать и установить
+
+1. Перейдите на страницу **[последнего релиза](https://github.com/topalovv925-cell/QuadroVPN/releases/latest)** (аккаунт GitHub не требуется).
+2. Скачайте подходящий APK-файл:
+   - **`QuadroVPN-arm64-v8a.apk`** — рекомендуемый облегчённый вариант для большинства современных Android-смартфонов.
+   - **`QuadroVPN-universal.apk`** — универсальная сборка для любых устройств и архитектур.
+3. Установите APK на телефон (при необходимости разрешите установку из неизвестных источников) и импортируйте подписку URL, ссылку конфигурации или JSON.
+
+## Возможности
+
+- **Ядро Xray-core v26.11.9 (`AndroidLibXrayLite`):** нативный `tun`-режим без сторонних прослоек.
+- **Протоколы:** `VLESS` (TCP / WS / gRPC / HTTPUpgrade / XHTTP + **REALITY** / TLS), `Hysteria2` (+ Salamander), `VMess`, `Trojan`, `Shadowsocks`.
+- **Quadro Ping:** быстрая построчная проверка задержки с живым обновлением `ms` и реальным UDP/QUIC-пингом для Hysteria2.
+- **Гибкая маршрутизация и прокси:** раздельное туннелирование по приложениям (Per-App Proxy), профили маршрутизации, настройка DNS и MTU, локальный SOCKS5/HTTP-прокси.
+- **Персонализация:** тёмная тема **Obsidian Gold**, 8 сменных иконок приложения, 10 языков интерфейса, резервное копирование и экспорт/импорт по QR-коду, подробные логи туннеля.
+
+## Автоматический выпуск новых версий
+
+Сборка и публикация APK настроены через **GitHub Actions** (`.github/workflows/build-apk.yml`). Чтобы выпустить новую версию, создайте тег вида `v1.0.1` — GitHub автоматически соберёт `arm64-v8a`, `armeabi-v7a` и `universal` APK и прикрепит их к новому релизу в разделе **Releases**.
 '''
-if ping_path.read_text(encoding="utf-8") != ping_code:
-    ping_path.write_text(ping_code, encoding="utf-8")
-    changed.append(str(ping_path))
-
-# 3. QuadroViewModel.kt — incremental per-server live ping updates + immediate spinner removal + hard timeout
-vm_path = Path("app/src/main/java/com/quadro/vpn/ui/QuadroViewModel.kt")
-vm = vm_path.read_text(encoding="utf-8")
-orig_vm = vm
-
-if "import com.quadro.vpn.vpn.CoreBridge" not in vm:
-    vm = vm.replace(
-        "import com.quadro.vpn.vpn.QuadroVpnService",
-        "import com.quadro.vpn.vpn.CoreBridge\n    import com.quadro.vpn.vpn.QuadroVpnService\n    import kotlinx.coroutines.Job\n    import kotlinx.coroutines.withTimeoutOrNull",
-        1,
-    )
-
-if "_livePingOverrides" not in vm:
-    vm = vm.replace(
-        "val servers: StateFlow<List<ServerConfig>> = repo.serversFlow\n            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())",
-        """private val _livePingOverrides = MutableStateFlow<Map<String, Int>>(emptyMap())
-        private var pingJob: Job? = null
-
-        val servers: StateFlow<List<ServerConfig>> = combine(repo.serversFlow, _livePingOverrides) { list, overrides ->
-            if (overrides.isEmpty()) list else list.map { srv -> overrides[srv.id]?.let { srv.copy(pingMs = it) } ?: srv }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())""",
-        1,
-    )
-
-# Replace pingProvider(...) cleanly
-start_marker = "fun pingProvider(providerId: String? = null) {"
-end_marker = "fun regenerateSocksCredentials() {"
-if start_marker in vm and end_marker in vm:
-    s_idx = vm.index(start_marker)
-    e_idx = vm.index(end_marker)
-    new_ping_fn = '''fun pingProvider(providerId: String? = null) {
-            pingJob?.cancel()
-            pingJob = viewModelScope.launch {
-                _isBusy.value = true
-                CoreBridge.init(getApplication())
-                val targetList = if (providerId == null) servers.value else servers.value.filter { it.providerId == providerId }
-                val targetIds = targetList.map { it.id }.toSet()
-                _pingingServerIds.value = targetIds
-                try {
-                    val provider = providerId?.let { id -> providers.value.find { it.id == id } }
-                    val protoName = provider?.pingProtocol ?: settings.value.globalPingProtocol
-                    val proto = runCatching { PingProtocol.valueOf(protoName) }.getOrDefault(PingProtocol.QUADRO_PING)
-                    val url = provider?.pingUrl ?: settings.value.globalPingUrl
-
-                    val results = targetList.map { srv ->
-                        async {
-                            val ms = withTimeoutOrNull(4500L) {
-                                PingEngine.pingServer(srv, proto, url, timeoutMs = 3500)
-                            } ?: -1
-                            _livePingOverrides.update { it + (srv.id to ms) }
-                            _pingingServerIds.update { it - srv.id }
-                            srv.id to ms
-                        }
-                    }.awaitAll().toMap()
-
-                    val updated = repo.serversFlow.first().map { srv ->
-                        results[srv.id]?.let { srv.copy(pingMs = it) } ?: srv
-                    }
-                    repo.saveServers(updated)
-                    _livePingOverrides.value = emptyMap()
-                    TunnelLogStore.log(LogLevel.INFO, "PING", "Tested ${results.size} server(s) via ${proto.label}")
-                    notify("Пинг завершён (${results.size})")
-                } finally {
-                    _pingingServerIds.value = emptySet()
-                    _isBusy.value = false
-                }
-            }
-        }
-
-        '''
-    vm = vm[:s_idx] + new_ping_fn + vm[e_idx:]
-
-if vm != orig_vm:
-    vm_path.write_text(vm, encoding="utf-8")
-    changed.append(str(vm_path))
+if not readme_path.exists() or readme_path.read_text(encoding="utf-8") != readme_content:
+    readme_path.write_text(readme_content, encoding="utf-8")
+    changed.append(str(readme_path))
 
 if changed:
     subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
     subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
     subprocess.run(["git", "add"] + changed, check=True)
-    subprocess.run(["git", "commit", "-m", "Fix hanging ping spinners with per-server live updates and hard timeout [skip ci]"], check=False)
+    subprocess.run(["git", "commit", "-m", "Add ABI splits (arm64/universal) and public download README [skip ci]"], check=False)
     subprocess.run(["git", "push", "origin", "main"], check=False)
 print("Patched files:", changed)
